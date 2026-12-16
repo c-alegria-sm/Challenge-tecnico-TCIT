@@ -94,6 +94,127 @@ jobs:
 
           npm run e2e -- --workers=1
 
+  frontend:
+    name: Frontend (unit y build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Instalar dependencias del frontend
+        working-directory: frontend
+        run: npm ci
+
+      - name: Ejecutar tests unitarios (Vitest)
+        working-directory: frontend
+        run: npm test
+
+      - name: Compilar bundle de producción (Vite)
+        working-directory: frontend
+        env:
+          VITE_API_URL: http://localhost:3001
+        run: npm run build
+
+  e2e:
+    name: E2E full-stack (Playwright Chromium)
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: posts
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/posts
+      PORT: '3001'
+      FRONTEND_ORIGIN: http://localhost:5173
+      VITE_API_URL: http://localhost:3001
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Instalar dependencias de backend y frontend
+        run: |
+          npm --prefix backend ci
+          npm --prefix frontend ci
+
+      - name: Instalar Chromium para Playwright
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Inicializar esquema y cargar seed de 100 posts
+        working-directory: backend
+        run: |
+          node --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            import { pool } from './src/db/pool.js';
+            await pool.query(readFileSync('./src/db/schema.sql', 'utf8'));
+            await pool.end();
+          "
+          npm run seed -- --reset
+
+      - name: Ejecutar E2E de frontend contra backend real
+        shell: bash
+        run: |
+          set -euo pipefail
+          node backend/src/server.js &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3001/health >/dev/null; then
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "El proceso del backend terminó inesperadamente"
+              exit 1
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "El backend no respondió a tiempo en /health"
+              exit 1
+            fi
+            sleep 1
+          done
+
+          cd frontend
+          npm run e2e -- --workers=1
+
+      - name: Subir evidencia de fallos de Playwright
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: frontend/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
   security:
     name: Seguridad (Trivy)
     runs-on: ubuntu-latest
